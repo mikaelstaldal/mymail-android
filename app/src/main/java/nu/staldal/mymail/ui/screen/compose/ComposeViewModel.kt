@@ -737,7 +737,11 @@ class ComposeViewModel @Inject constructor(
                         val contentLength = body.contentLength()
                         if (contentLength < 0 || contentLength > MAX_ATTACHMENT_BYTES) {
                             body.close()
-                            _attachmentError.value = "Attachment too large to re-download"
+                            _attachmentError.value = if (contentLength < 0) {
+                                "Cannot re-download attachment: server did not provide a valid Content-Length"
+                            } else {
+                                "Attachment exceeds the 100 MB download limit"
+                            }
                             _isAttachmentLoading.value = false
                             return@launch
                         }

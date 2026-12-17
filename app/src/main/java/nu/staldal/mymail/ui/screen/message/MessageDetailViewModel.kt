@@ -7,6 +7,8 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -15,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import nu.staldal.mymail.model.AttachmentMeta
 import nu.staldal.mymail.model.Folder
 import nu.staldal.mymail.model.MessageDetail
@@ -260,41 +263,52 @@ class MessageDetailViewModel @Inject constructor(
 
             draftRepository.downloadAttachment(attachmentId).fold(
                 onSuccess = { body ->
-                    val contentLength = body.contentLength()
-                    if (contentLength < 0 || contentLength > MAX_ATTACHMENT_BYTES) {
-                        body.close()
-                        _attachmentStates.value = _attachmentStates.value + (attachmentId to
-                            AttachmentState.Error("Attachment too large to download"))
-                        return@fold
-                    }
+                    var cachedFile: File? = null
+                    val state = try {
+                        withContext(Dispatchers.IO) {
+                            // Closing a streaming response can drain the socket, so keep use on IO too.
+                            body.use {
+                                val contentLength = it.contentLength()
+                                if (contentLength < 0) {
+                                    return@use AttachmentState.Error(
+                                        "Cannot download attachment: server did not provide a valid Content-Length",
+                                    )
+                                }
+                                if (contentLength > MAX_ATTACHMENT_BYTES) {
+                                    return@use AttachmentState.Error("Attachment exceeds the 100 MB download limit")
+                                }
 
-                    val rawMimeType = meta.contentType.substringBefore(";").trim().lowercase()
-                    if (rawMimeType in BLOCKED_MIME_TYPES) {
-                        body.close()
-                        _attachmentStates.value = _attachmentStates.value + (attachmentId to
-                            AttachmentState.BlockedMimeType("This file type cannot be opened for security reasons"))
-                        return@fold
-                    }
+                                val rawMimeType = meta.contentType.substringBefore(";").trim().lowercase()
+                                if (rawMimeType in BLOCKED_MIME_TYPES) {
+                                    return@use AttachmentState.BlockedMimeType(
+                                        "This file type cannot be opened for security reasons",
+                                    )
+                                }
 
-                    try {
-                        val attachDir = File(getApplication<Application>().cacheDir, "attachments")
-                        attachDir.mkdirs()
-                        val file = File(attachDir, meta.filename)
-                        file.outputStream().use { out ->
-                            body.byteStream().copyTo(out)
+                                val attachDir = File(getApplication<Application>().cacheDir, "attachments")
+                                attachDir.mkdirs()
+                                val file = File(attachDir, meta.filename)
+                                cachedFile = file
+                                file.outputStream().use { out ->
+                                    it.byteStream().copyTo(out)
+                                }
+
+                                val uri = FileProvider.getUriForFile(
+                                    getApplication(),
+                                    "nu.staldal.mymail.fileprovider",
+                                    file,
+                                )
+                                AttachmentState.Ready(uri)
+                            }
                         }
-                        cachedAttachmentFiles.add(file)
-
-                        val uri = FileProvider.getUriForFile(
-                            getApplication(),
-                            "nu.staldal.mymail.fileprovider",
-                            file,
-                        )
-                        _attachmentStates.value = _attachmentStates.value + (attachmentId to AttachmentState.Ready(uri))
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
-                        _attachmentStates.value = _attachmentStates.value + (attachmentId to
-                            AttachmentState.Error(e.message ?: "Failed to save attachment"))
+                        AttachmentState.Error(e.message ?: "Failed to save attachment")
+                    } finally {
+                        cachedFile?.let { cachedAttachmentFiles.add(it) }
                     }
+                    _attachmentStates.value = _attachmentStates.value + (attachmentId to state)
                 },
                 onFailure = { error ->
                     _attachmentStates.value = _attachmentStates.value + (attachmentId to
