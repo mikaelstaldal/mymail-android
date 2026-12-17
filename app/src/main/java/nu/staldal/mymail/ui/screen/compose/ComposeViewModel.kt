@@ -39,7 +39,6 @@ import org.apache.james.mime4j.dom.address.Group
 import org.apache.james.mime4j.dom.address.Mailbox
 import org.apache.james.mime4j.field.address.DefaultAddressParser
 import java.io.File
-import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import javax.inject.Inject
 

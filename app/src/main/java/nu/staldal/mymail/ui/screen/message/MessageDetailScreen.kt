@@ -5,6 +5,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -61,6 +64,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -109,6 +113,20 @@ fun MessageDetailScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+
+    var pendingSaveId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val saveAttachmentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("*/*"),
+    ) { destination ->
+        val attachment = (viewModel.uiState.value as? MessageDetailUiState.Success)
+            ?.message?.attachments?.find { it.id.toLong() == pendingSaveId }
+        pendingSaveId = null
+        if (destination != null && attachment != null) {
+            viewModel.saveAttachment(attachment.id.toLong(), attachment, destination) {
+                Toast.makeText(context, "Saved ${attachment.filename}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     LaunchedEffect(messageId) {
         viewModel.loadMessage(messageId)
@@ -327,14 +345,17 @@ fun MessageDetailScreen(
                                 attachment = attachment,
                                 state = attachmentStates[attachId] ?: AttachmentState.Idle,
                                 riskText = risk?.let { warningText(it) },
-                                onTap = {
+                                onSave = {
+                                    pendingSaveId = attachId
+                                    saveAttachmentLauncher.launch(attachment.filename)
+                                },
+                                onOpen = {
                                     val openOrDownload: () -> Unit = {
-                                        val attachState = attachmentStates[attachId]
-                                        if (attachState is AttachmentState.Ready) {
+                                        viewModel.downloadAttachment(attachId, attachment) { uri ->
                                             if (isCalendarAttachment(attachment.contentType, attachment.filename)) {
                                                 scope.launch {
                                                     val content = runCatching {
-                                                        context.contentResolver.openInputStream(attachState.uri)
+                                                        context.contentResolver.openInputStream(uri)
                                                             ?.bufferedReader()?.use { it.readText() }
                                                     }.getOrNull()
                                                     val event = content?.let { parseIcsEvent(it) }
@@ -350,7 +371,7 @@ fun MessageDetailScreen(
                                                 }
                                             } else {
                                                 val intent = Intent(Intent.ACTION_VIEW).apply {
-                                                    setDataAndType(attachState.uri, context.contentResolver.getType(attachState.uri))
+                                                    setDataAndType(uri, context.contentResolver.getType(uri))
                                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                                 }
                                                 try {
@@ -359,14 +380,9 @@ fun MessageDetailScreen(
                                                     scope.launch { snackbarHostState.showSnackbar("No app found to open this file") }
                                                 }
                                             }
-                                        } else if (
-                                            attachState !is AttachmentState.Downloading &&
-                                            attachState !is AttachmentState.BlockedMimeType
-                                        ) {
-                                            viewModel.downloadAttachment(attachId, attachment)
                                         }
                                     }
-                                    if (risk != null && attachmentStates[attachId] is AttachmentState.Ready) {
+                                    if (risk != null) {
                                         pendingRiskyOpen = warningText(risk) to openOrDownload
                                     } else openOrDownload()
                                 },
@@ -619,13 +635,13 @@ private fun HeaderRow(label: String, value: String) {
 private fun AttachmentRow(
     attachment: AttachmentMeta,
     state: AttachmentState,
-    onTap: () -> Unit,
+    onSave: () -> Unit,
+    onOpen: () -> Unit,
     riskText: String? = null,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = state !is AttachmentState.Downloading && state !is AttachmentState.BlockedMimeType) { onTap() }
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
         riskText?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -651,6 +667,9 @@ private fun AttachmentRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            val enabled = state !is AttachmentState.Downloading && state !is AttachmentState.BlockedMimeType
+            TextButton(onClick = onSave, enabled = enabled) { Text("Save") }
+            TextButton(onClick = onOpen, enabled = enabled) { Text("Open") }
             if (state is AttachmentState.Downloading) {
                 CircularProgressIndicator(modifier = Modifier.size(20.dp))
             }

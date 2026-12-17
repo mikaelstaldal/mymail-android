@@ -257,7 +257,17 @@ class MessageDetailViewModel @Inject constructor(
         }
     }
 
-    fun downloadAttachment(attachmentId: Long, meta: AttachmentMeta) {
+    fun downloadAttachment(
+        attachmentId: Long,
+        meta: AttachmentMeta,
+        onReady: (Uri) -> Unit,
+    ) {
+        if (_attachmentStates.value[attachmentId] is AttachmentState.Downloading) return
+        val ready = _attachmentStates.value[attachmentId] as? AttachmentState.Ready
+        if (ready != null) {
+            onReady(ready.uri)
+            return
+        }
         viewModelScope.launch {
             _attachmentStates.value = _attachmentStates.value + (attachmentId to AttachmentState.Downloading)
 
@@ -287,7 +297,7 @@ class MessageDetailViewModel @Inject constructor(
 
                                 val attachDir = File(getApplication<Application>().cacheDir, "attachments")
                                 attachDir.mkdirs()
-                                val file = File(attachDir, meta.filename)
+                                val file = File.createTempFile("attachment-", "-${File(meta.filename).name}", attachDir)
                                 cachedFile = file
                                 file.outputStream().use { out ->
                                     it.byteStream().copyTo(out)
@@ -309,12 +319,39 @@ class MessageDetailViewModel @Inject constructor(
                         cachedFile?.let { cachedAttachmentFiles.add(it) }
                     }
                     _attachmentStates.value = _attachmentStates.value + (attachmentId to state)
+                    if (state is AttachmentState.Ready) onReady(state.uri)
                 },
                 onFailure = { error ->
                     _attachmentStates.value = _attachmentStates.value + (attachmentId to
                         AttachmentState.Error(error.message ?: "Failed to download attachment"))
                 },
             )
+        }
+    }
+
+    fun saveAttachment(attachmentId: Long, meta: AttachmentMeta, destination: Uri, onSaved: () -> Unit) {
+        downloadAttachment(attachmentId, meta) { source ->
+            viewModelScope.launch {
+                _attachmentStates.value = _attachmentStates.value + (attachmentId to AttachmentState.Downloading)
+                try {
+                    withContext(Dispatchers.IO) {
+                        val resolver = getApplication<Application>().contentResolver
+                        val input = resolver.openInputStream(source) ?: error("Cannot read attachment")
+                        input.use {
+                            val output = resolver.openOutputStream(destination, "wt")
+                                ?: error("Cannot open save destination")
+                            output.use { out -> it.copyTo(out) }
+                        }
+                    }
+                    _attachmentStates.value = _attachmentStates.value + (attachmentId to AttachmentState.Ready(source))
+                    onSaved()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _attachmentStates.value = _attachmentStates.value +
+                        (attachmentId to AttachmentState.Error(e.message ?: "Failed to save attachment"))
+                }
+            }
         }
     }
 
